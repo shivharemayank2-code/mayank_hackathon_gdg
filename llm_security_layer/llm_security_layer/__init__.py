@@ -1,6 +1,13 @@
 """LLM Security Layer — protection against prompt injection, jailbreaks, and data leaks."""
 
 from .audit import AuditEvent, AuditLogger
+from .benchmark import (
+    BenchmarkReport,
+    RedTeamCase,
+    format_report,
+    load_cases_from_json,
+    run_benchmark,
+)
 from .detectors.data_leak import DataLeakDetector
 from .detectors.injection import PromptInjectionDetector
 from .detectors.jailbreak import JailbreakDetector
@@ -22,6 +29,7 @@ __all__ = [
     "Action",
     "AuditEvent",
     "AuditLogger",
+    "BenchmarkReport",
     "ContextIsolator",
     "DataLeakDetector",
     "Finding",
@@ -29,6 +37,7 @@ __all__ = [
     "JailbreakDetector",
     "PolicyPreset",
     "PromptInjectionDetector",
+    "RedTeamCase",
     "SecurityBlockedError",
     "SecurityDecision",
     "SecurityLayer",
@@ -37,4 +46,7 @@ __all__ = [
     "Severity",
     "TextNormalizer",
     "ThreatCategory",
+    "format_report",
+    "load_cases_from_json",
+    "run_benchmark",
 ]

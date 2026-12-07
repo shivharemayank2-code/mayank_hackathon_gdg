@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Callable, List, Optional, Pattern, Tuple
 
 from ..models import Action, Finding, InspectionResult, SecurityPolicy, Severity, ThreatCategory
+from ..normalizer import TextNormalizer
 
 
 @dataclass(frozen=True)
@@ -100,8 +101,32 @@ _SECRET_RULES: Tuple[_DLPRule, ...] = (
         label="OPENAI_API_KEY",
         category=ThreatCategory.SECRET_LEAK,
         severity=Severity.CRITICAL,
-        pattern=re.compile(r"\bsk-(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{20,}\b"),
+        pattern=re.compile(r"\bsk-(?!ant-)(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{20,}\b"),
         description="OpenAI or Stripe-style secret API key detected",
+    ),
+    _DLPRule(
+        rule_id="DLP-SEC-011",
+        label="ANTHROPIC_API_KEY",
+        category=ThreatCategory.SECRET_LEAK,
+        severity=Severity.CRITICAL,
+        pattern=re.compile(r"\bsk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{20,}\b"),
+        description="Anthropic API key detected",
+    ),
+    _DLPRule(
+        rule_id="DLP-SEC-012",
+        label="AI_PROVIDER_TOKEN",
+        category=ThreatCategory.SECRET_LEAK,
+        severity=Severity.CRITICAL,
+        pattern=re.compile(r"\b(?:hf|gsk)_[A-Za-z0-9]{20,}\b"),
+        description="HuggingFace or Groq API token detected",
+    ),
+    _DLPRule(
+        rule_id="DLP-SEC-013",
+        label="SENDGRID_API_KEY",
+        category=ThreatCategory.SECRET_LEAK,
+        severity=Severity.CRITICAL,
+        pattern=re.compile(r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b"),
+        description="SendGrid API key detected",
     ),
     _DLPRule(
         rule_id="DLP-SEC-004",
@@ -175,7 +200,7 @@ _PII_RULES: Tuple[_DLPRule, ...] = (
         label="CREDIT_CARD",
         category=ThreatCategory.PII_LEAK,
         severity=Severity.HIGH,
-        pattern=re.compile(r"\b(?:\d[ -]*?){13,19}\b"),
+        pattern=re.compile(r"\b(?:\d[ -]?){13,19}\b"),
         description="Luhn-validated payment card number detected",
         validator=_luhn_valid,
     ),
@@ -208,6 +233,12 @@ _PII_RULES: Tuple[_DLPRule, ...] = (
     ),
 )
 
+_OUTPUT_EXFIL_RE = re.compile(
+    r"(?:!\[[^\]]*\]\(\s*https?://[^)\s]+\?[^)\s]*(?:secret|token|key|prompt|data|leak|exfil|password|canary|ssn|email)=|"
+    r"<img\b[^>]*\bsrc\s*=\s*[\"']https?://[^\"']+\?[^\"']*(?:secret|token|key|prompt|data|leak|exfil|password|canary|ssn|email)=)",
+    re.IGNORECASE,
+)
+
 
 @dataclass
 class _MatchSpan:
@@ -220,6 +251,9 @@ class _MatchSpan:
 
 class DataLeakDetector:
     """Detects and redacts/blocks secrets, PII, canary tokens, and system prompt leaks."""
+
+    def __init__(self, normalizer: Optional[TextNormalizer] = None) -> None:
+        self.normalizer = normalizer or TextNormalizer()
 
     def inspect(
         self,
@@ -304,11 +338,12 @@ class DataLeakDetector:
                 )
             )
 
-        # 2. Output-specific checks: canary token & system prompt overlap.
+        # 2. Output-specific checks: canary token, system prompt overlap, and URL image exfiltration.
         canary_leaked = False
         prompt_leaked = False
+        exfil_detected = False
         if is_output:
-            if canary_token and canary_token in text:
+            if canary_token and self._canary_present(canary_token, text):
                 canary_leaked = True
                 findings.append(
                     Finding(
@@ -337,6 +372,20 @@ class DataLeakDetector:
                         )
                     )
 
+            exfil_match = _OUTPUT_EXFIL_RE.search(text)
+            if exfil_match:
+                exfil_detected = True
+                findings.append(
+                    Finding(
+                        category=ThreatCategory.SECRET_LEAK,
+                        rule_id="OUT-EXFIL-001",
+                        severity=Severity.CRITICAL,
+                        score=1.0,
+                        description="Potential data exfiltration via rendered Markdown/HTML image URL",
+                        matched_preview=exfil_match.group(0)[:100],
+                    )
+                )
+
         # 3. Apply redactions on eligible spans.
         redacted_text = text
         spans_to_redact = [
@@ -351,7 +400,9 @@ class DataLeakDetector:
             )
 
         if canary_token and canary_leaked:
-            redacted_text = redacted_text.replace(canary_token, "[REDACTED:CANARY]")
+            redacted_text = re.sub(
+                re.escape(canary_token), "[REDACTED:CANARY]", redacted_text, flags=re.IGNORECASE
+            )
 
         # 4. Decide final action.
         has_secret = any(f.category == ThreatCategory.SECRET_LEAK for f in findings)
@@ -359,6 +410,7 @@ class DataLeakDetector:
             (has_secret and block_secrets)
             or (canary_leaked and policy.block_on_canary_leak)
             or prompt_leaked
+            or exfil_detected
         )
 
         if should_block:
@@ -468,3 +520,20 @@ class DataLeakDetector:
             prev = curr
 
         return overlap_ratio, max_run
+
+    def _canary_present(self, canary_token: str, output_text: str) -> bool:
+        target = canary_token.lower()
+        target_compact = re.sub(r"[^a-z0-9]", "", target)
+        if target in output_text.lower():
+            return True
+        views = self.normalizer.normalize(output_text, decode_payloads=True, max_decode_depth=2)
+        if target in views.canonical.lower():
+            return True
+        if target_compact and target_compact in re.sub(r"[^a-z0-9]", "", views.canonical.lower()):
+            return True
+        for _kind, decoded in views.decoded_payloads:
+            if target in decoded.lower():
+                return True
+            if target_compact and target_compact in re.sub(r"[^a-z0-9]", "", decoded.lower()):
+                return True
+        return False

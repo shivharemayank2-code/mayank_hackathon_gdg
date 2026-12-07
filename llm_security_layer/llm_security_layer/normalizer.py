@@ -82,9 +82,9 @@ _LEET_MAP = str.maketrans(
     }
 )
 
-# Zero-width, directional formatting, and soft-hyphen characters.
+# Zero-width, directional formatting, variation selectors, and soft-hyphen characters.
 _INVISIBLE_CHARS_RE = re.compile(
-    r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u00ad\u034f\u061c\u180e]"
+    r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u00ad\u034f\u061c\u180e\ufe00-\ufe0f\U000e0100-\U000e01ef]"
 )
 # Unicode tag characters U+E0000 - U+E007F (used for invisible ASCII smuggling).
 _TAG_CHARS_RE = re.compile(r"[\U000e0000-\U000e007f]+")
@@ -96,8 +96,8 @@ _BASE64_TOKEN_RE = re.compile(
 )
 # Hex-encoded strings (e.g. 69676e6f726520... at least 16 hex bytes = 32 chars).
 _HEX_TOKEN_RE = re.compile(r"\b(?:0x)?([0-9a-fA-F]{32,})\b")
-# URL-encoded sequences with >= 3 percent-escapes.
-_URL_ENC_RE = re.compile(r"(?:%[0-9a-fA-F]{2}){3,}")
+# URL-encoded percent-escape sequences (triggered when >= 3 escapes appear).
+_URL_ENC_RE = re.compile(r"%[0-9a-fA-F]{2}")
 # Spaced-out / punctuated single letters like "i g n o r e" or "i.g.n.o.r.e".
 _SPACED_LETTERS_RE = re.compile(r"(?:\b[a-zA-Z] ){3,}[a-zA-Z]\b")
 
@@ -220,19 +220,23 @@ class TextNormalizer:
         return collapsed
 
     def _extract_encoded_payloads(
-        self, text: str, *, max_depth: int = 2
+        self, text: str, *, max_depth: int = 2, max_payloads: int = 32
     ) -> List[Tuple[str, str]]:
         results: List[Tuple[str, str]] = []
         seen: set[str] = set()
         queue: List[Tuple[str, int]] = [(text, 0)]
 
-        while queue:
+        while queue and len(results) < max_payloads:
             current, depth = queue.pop(0)
             if depth >= max_depth:
                 continue
 
             for match in _BASE64_TOKEN_RE.finditer(current):
+                if len(results) >= max_payloads:
+                    break
                 token = match.group(0)
+                if len(token) > 16_384:
+                    continue
                 decoded = self._try_decode_base64(token)
                 if decoded and decoded not in seen:
                     seen.add(decoded)
@@ -240,22 +244,24 @@ class TextNormalizer:
                     queue.append((decoded, depth + 1))
 
             for match in _HEX_TOKEN_RE.finditer(current):
+                if len(results) >= max_payloads:
+                    break
                 hex_str = match.group(1)
-                if len(hex_str) % 2 == 0:
+                if len(hex_str) <= 16_384 and len(hex_str) % 2 == 0:
                     decoded = self._try_decode_hex(hex_str)
                     if decoded and decoded not in seen:
                         seen.add(decoded)
                         results.append(("hex", decoded))
                         queue.append((decoded, depth + 1))
 
-            if _URL_ENC_RE.search(current):
-                unquoted = urllib.parse.unquote(current)
+            if len(results) < max_payloads and len(_URL_ENC_RE.findall(current)) >= 3:
+                unquoted = urllib.parse.unquote_plus(current)
                 if unquoted != current and self._is_printable_text(unquoted) and unquoted not in seen:
                     seen.add(unquoted)
                     results.append(("url_encoded", unquoted))
                     queue.append((unquoted, depth + 1))
 
-            if re.search(r"\brot13\b", current, re.IGNORECASE):
+            if len(results) < max_payloads and re.search(r"\brot13\b", current, re.IGNORECASE):
                 rot = codecs.decode(current, "rot_13")
                 if rot != current and rot not in seen:
                     seen.add(rot)

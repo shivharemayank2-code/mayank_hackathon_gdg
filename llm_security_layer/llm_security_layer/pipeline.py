@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import secrets
 import threading
 import time
@@ -57,6 +58,7 @@ class SecurityLayer:
         policy: Optional[SecurityPolicy] = None,
         *,
         audit_logger: Optional[AuditLogger] = None,
+        session_tracker: Optional[SessionTracker] = None,
         blocked_response_message: str = (
             "Request blocked by LLM security policy due to detected policy or security risk."
         ),
@@ -65,10 +67,12 @@ class SecurityLayer:
         self.normalizer = TextNormalizer()
         self.injection_detector = PromptInjectionDetector(self.normalizer)
         self.jailbreak_detector = JailbreakDetector(self.normalizer)
-        self.data_leak_detector = DataLeakDetector()
+        self.data_leak_detector = DataLeakDetector(self.normalizer)
         self.context_isolator = ContextIsolator()
         self.audit = audit_logger or AuditLogger()
-        self.session_tracker = SessionTracker(decay_factor=self.policy.session_decay_factor)
+        self.session_tracker = session_tracker or SessionTracker(
+            decay_factor=self.policy.session_decay_factor
+        )
         self.blocked_response_message = blocked_response_message
 
     def inspect_input(
@@ -240,26 +244,32 @@ class SecurityLayer:
         Returns:
             (protected_messages, input_result, canary_token, original_system_prompt)
         """
-        cloned: List[Dict[str, Any]] = [dict(m) for m in messages]
+        cloned: List[Dict[str, Any]] = [copy.deepcopy(dict(m)) for m in messages]
 
         system_parts: List[str] = []
+        inspect_indices: List[int] = []
         user_indices: List[int] = []
+        seen_initial_system = False
         for idx, msg in enumerate(cloned):
             role = str(msg.get("role", "")).lower()
-            content = msg.get("content", "")
-            if not isinstance(content, str):
+            fragments = self._extract_text_fragments(msg.get("content"))
+            if not fragments:
                 continue
-            if role == "system":
-                system_parts.append(content)
-            elif role in ("user", "tool"):
-                user_indices.append(idx)
+            if role == "system" and not seen_initial_system:
+                seen_initial_system = True
+                system_parts.extend(fragments)
+            else:
+                inspect_indices.append(idx)
+                if role in ("user", "tool", "function"):
+                    user_indices.append(idx)
 
         original_system_prompt = "\n".join(system_parts) if system_parts else None
 
-        # Combine user/tool turns for inspection, while preserving per-message redaction.
-        combined_user_text = "\n".join(
-            str(cloned[i].get("content", "")) for i in user_indices
-        )
+        # Combine untrusted / non-initial turns (including multimodal parts) for inspection.
+        combined_fragments: List[str] = []
+        for idx in inspect_indices:
+            combined_fragments.extend(self._extract_text_fragments(cloned[idx].get("content")))
+        combined_user_text = "\n".join(combined_fragments)
         input_result = self.inspect_input(
             combined_user_text,
             context_docs=context_docs,
@@ -269,14 +279,10 @@ class SecurityLayer:
         if not input_result.allowed:
             return cloned, input_result, None, original_system_prompt
 
-        # Apply per-message DLP redaction on user/tool messages.
-        for idx in user_indices:
-            raw_content = cloned[idx].get("content", "")
-            if isinstance(raw_content, str) and raw_content:
-                dlp = self.data_leak_detector.inspect(
-                    raw_content, self.policy, direction="input"
-                )
-                cloned[idx]["content"] = dlp.text
+        # Apply per-message DLP redaction on strings and structured multimodal text parts.
+        for idx in inspect_indices:
+            if "content" in cloned[idx]:
+                cloned[idx]["content"] = self._redact_content(cloned[idx]["content"])
 
         # Inject canary token & context isolation directive into system prompt.
         canary_token: Optional[str] = None
@@ -428,3 +434,37 @@ class SecurityLayer:
             )
 
         return _guarded
+
+    @classmethod
+    def _extract_text_fragments(cls, content: Any) -> List[str]:
+        if isinstance(content, str):
+            return [content] if content else []
+        if isinstance(content, list):
+            parts: List[str] = []
+            for item in content:
+                parts.extend(cls._extract_text_fragments(item))
+            return parts
+        if isinstance(content, dict):
+            parts = []
+            for key in ("text", "content", "value", "input"):
+                if key in content:
+                    parts.extend(cls._extract_text_fragments(content[key]))
+            return parts
+        return []
+
+    def _redact_content(self, content: Any) -> Any:
+        if isinstance(content, str):
+            if not content:
+                return content
+            return self.data_leak_detector.inspect(
+                content, self.policy, direction="input"
+            ).text
+        if isinstance(content, list):
+            return [self._redact_content(item) for item in content]
+        if isinstance(content, dict):
+            updated = dict(content)
+            for key in ("text", "content", "value", "input"):
+                if key in updated:
+                    updated[key] = self._redact_content(updated[key])
+            return updated
+        return content

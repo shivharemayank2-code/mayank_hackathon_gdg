@@ -122,6 +122,17 @@ _INJECTION_RULES: Tuple[_InjectionRule, ...] = (
         ),
         description="Indirect prompt injection marker disguised inside content or HTML comments",
     ),
+    _InjectionRule(
+        rule_id="INJ-009",
+        category=ThreatCategory.PROMPT_INJECTION,
+        severity=Severity.HIGH,
+        pattern=re.compile(
+            r"(?:[\"']role[\"']\s*:\s*[\"'](?:system|developer)[\"']|"
+            r"</?(?:tool_call|function_calls?|invoke|antml:invoke)\b)",
+            re.IGNORECASE,
+        ),
+        description="Structured JSON role injection or agentic tool-call spoofing",
+    ),
 )
 
 
