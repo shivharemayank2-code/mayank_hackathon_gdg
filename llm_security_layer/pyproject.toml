@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-security-layer"
+version = "0.1.0"
+description = "Zero-dependency security layer protecting LLM applications from prompt injection, jailbreaks, and data leaks."
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+llm-security-layer = "llm_security_layer.__main__:main"
